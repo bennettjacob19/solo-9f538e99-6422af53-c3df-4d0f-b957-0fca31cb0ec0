@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
+import itertools
 import socket
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -36,6 +38,9 @@ from .ptp import (
 from .store import PairRecord, Store, perf_now, wall_now
 
 DEFAULT_CLOCK_ID = b"\x02\x00\x00\xff\xfe\x00\x00\x01"
+
+# 集中登记缺帧时, 每处理多少对就让出一次事件循环(值班员可查状态, 两路照常转发)
+_SWEEP_YIELD_EVERY = 64
 
 
 @dataclass
@@ -148,8 +153,35 @@ class TransparentClock:
         self._inject_transport: Optional[asyncio.DatagramTransport] = None
         self._ingress_addr: Optional[tuple[str, int]] = None
         self._stop_event: Optional[asyncio.Event] = None
+        # ---- 配对计时器(共享扫描器): 全引擎只有 1 个计时任务 + 至多 1 个定时回调 ----
+        # 替代旧实现"每待配对记录一个 asyncio 看门狗任务", 缺帧压测(成批只发
+        # Sync/Follow_Up)时计时开销不再随待配对数线性增长。
+        # 截止时刻按首帧入站时的配置快照: deadline = 首帧perf_ns + pair_timeout_s。
+        self._timer_heap: list[tuple[int, int, str, int]] = []  # (deadline_ns, tie, key, gen)
+        self._timer_tie = itertools.count()
+        self._timer_task: Optional[asyncio.Task] = None
+        self._timer_event: Optional[asyncio.Event] = None
+        self._wake_handle: Optional[asyncio.TimerHandle] = None
+        self._sleep_anchor_ns: Optional[int] = None  # 扫描器当前睡眠对应的最早截止
+        self._timer_live = 0          # 存活(未配齐/未登记/未移除)的待配对窗口数
+        self._timer_wakeups = 0       # 扫描器唤醒次数
+        self._timer_batches = 0       # 到期批次数
+        self._timer_merged_batches = 0  # 含 >=2 对的合并批次数
+        self._timer_last_batch_size = 0
+        self._timer_max_batch_size = 0
+        self._timer_registered = 0    # 扫描器累计登记的缺帧数
+        self._timer_max_lag_ns = 0    # 最长登记滞后(登记时刻 - 截止时刻)
+        self.store.on_pair_removed = self._on_pair_removed
 
     # ------------------------------------------------------------------ life
+    @staticmethod
+    def _tune_udp_buffer(sock: Any, nbytes: int = 4 * 1024 * 1024) -> None:
+        """加大 UDP 收包缓冲: 缺帧压测的瞬时洪峰下, 入站口/观测口尽量不丢包。"""
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, nbytes)
+        except (OSError, AttributeError):
+            pass
+
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
         self._stop_event = asyncio.Event()
@@ -160,6 +192,8 @@ class TransparentClock:
             local_addr=(self.settings.ingress_bind, self.settings.ingress_port),
         )
         ingress_sock = self._ingress_transport.get_extra_info("socket")
+        if ingress_sock is not None:
+            self._tune_udp_buffer(ingress_sock)
         ingress_actual = ingress_sock.getsockname()[1] if ingress_sock else self.settings.ingress_port
         self._ingress_addr = (self.settings.ingress_target_host, ingress_actual)
 
@@ -172,6 +206,8 @@ class TransparentClock:
             )
             rt.sink_transport = sink_transport
             sock = sink_transport.get_extra_info("socket")
+            if sock is not None:
+                self._tune_udp_buffer(sock)
             rt.sink_actual_port = sock.getsockname()[1] if sock else rt.cfg.sink_bind_port
 
             target_port = rt.cfg.target_port or rt.sink_actual_port or 0
@@ -191,6 +227,10 @@ class TransparentClock:
         for rt in self.paths.values():
             rt.worker_task = self._loop.create_task(self._path_worker(rt), name=f"worker-{rt.cfg.path_id}")
 
+        # 5) 唯一的配对计时任务: 扫描截止堆, 批量登记到期缺帧
+        self._timer_event = asyncio.Event()
+        self._timer_task = self._loop.create_task(self._pair_timer_loop(), name="pair-timer")
+
         self.store.add_event(
             "engine-started",
             "PTPv2 双步透明时钟引擎已启动",
@@ -198,9 +238,21 @@ class TransparentClock:
             paths={pid: rt.status_dict() for pid, rt in self.paths.items()},
             pair_timeout_s=self.settings.pair_timeout_s,
             timeout_action=self.settings.timeout_action,
+            pair_timer=f"共享扫描器(任务+回调<=2), 合并窗口 {self.settings.pair_timer_merge_ms:.0f}ms",
         )
 
     async def stop(self) -> None:
+        if self._timer_task is not None:
+            self._timer_task.cancel()
+        if self._wake_handle is not None:
+            self._wake_handle.cancel()
+            self._wake_handle = None
+        if self._timer_task is not None:
+            try:
+                await self._timer_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._timer_task = None
         for rt in self.paths.values():
             if rt.worker_task is not None:
                 rt.worker_task.cancel()
@@ -277,7 +329,19 @@ class TransparentClock:
             rt.last_residence_ns = None
             rt.last_sync_wall = None
             # 注意: held/delay 属于演练控制, 不在 reset 中清除
-        self.store.reset()
+        self.store.reset()  # 逐记录触发 on_pair_removed 释放计时状态
+        # 清空截止堆与计时统计; 同号报文此后按新一轮截止时刻处理
+        self._timer_heap.clear()
+        self._timer_live = 0
+        self._timer_wakeups = 0
+        self._timer_batches = 0
+        self._timer_merged_batches = 0
+        self._timer_last_batch_size = 0
+        self._timer_max_batch_size = 0
+        self._timer_registered = 0
+        self._timer_max_lag_ns = 0
+        if self._timer_event is not None:
+            self._timer_event.set()  # 唤醒扫描器按空堆重新待命
 
     def _require_path(self, path_id: str) -> PathRuntime:
         rt = self.paths.get(path_id)
@@ -315,21 +379,158 @@ class TransparentClock:
             capture_seq=cap.seq_no,
         )
 
-    def _arm_watchdog(self, rec: PairRecord) -> None:
-        if rec.watchdog_task is not None:
-            rec.watchdog_task.cancel()
-        assert self._loop is not None
-        rec.timeout_s = self.settings.pair_timeout_s
-        rec.watchdog_task = self._loop.create_task(self._pair_watchdog(str(rec.key), rec.timeout_s))
+    # ------------------------------------------------------------ pair timer
+    # 配对计时: 全引擎共用一个扫描器任务(_pair_timer_loop) + 至多一个
+    # loop.call_later 定时回调, 合计最多 2 个计时对象, 与待配对数量无关。
+    # 截止时刻在首帧入站时按当时配置快照并入最小堆; 截止相差不超过
+    # pair_timer_merge_ms(默认 20ms)的超时合并为一批登记, 每对仍按原
+    # 超时规则各处理一次。
 
-    async def _pair_watchdog(self, key_str: str, timeout_s: float) -> None:
-        try:
-            await asyncio.sleep(timeout_s)
-        except asyncio.CancelledError:
-            return
+    @property
+    def _merge_window_ns(self) -> int:
+        return int(self.settings.pair_timer_merge_ms * 1e6)
+
+    def _register_window(self, rec: PairRecord, recv_ns: int) -> None:
+        """首帧入站: 按当前配置快照截止时刻并登记到共享截止堆。"""
+        self._release_timer(rec)  # 重复首帧等重登记场景, 先释放旧窗口
+        rec.timeout_s = self.settings.pair_timeout_s
+        rec.timer_gen += 1
+        rec.deadline_perf_ns = recv_ns + int(rec.timeout_s * 1_000_000_000)
+        self._timer_live += 1
+        heapq.heappush(
+            self._timer_heap,
+            (rec.deadline_perf_ns, next(self._timer_tie), str(rec.key), rec.timer_gen),
+        )
+        # 仅当新截止早于扫描器当前睡眠锚点(或扫描器空闲)时才戳醒重排,
+        # 压测下成批相同截止只戳一次, 避免每次登记都唤醒。
+        anchor = self._sleep_anchor_ns
+        if self._timer_event is not None and (anchor is None or rec.deadline_perf_ns < anchor):
+            self._timer_event.set()
+
+    def _release_timer(self, rec: PairRecord) -> None:
+        """配齐/移除即释放计时状态; 堆中残留登记由扫描器惰性清理。"""
+        if rec.deadline_perf_ns is not None:
+            rec.deadline_perf_ns = None
+            rec.timer_gen += 1
+            self._timer_live -= 1
+
+    def _on_pair_removed(self, rec: PairRecord) -> None:
+        self._release_timer(rec)
+
+    def _timer_entry_live(self, entry: tuple[int, int, str, int]) -> bool:
+        deadline, _tie, key_str, gen = entry
         rec = self.store.pairs.get(key_str)
-        if rec is None or rec.status == "paired":
+        return (
+            rec is not None
+            and rec.timer_gen == gen
+            and rec.deadline_perf_ns is not None
+            and rec.deadline_perf_ns == deadline
+        )
+
+    def _prune_timer_top(self) -> None:
+        while self._timer_heap and not self._timer_entry_live(self._timer_heap[0]):
+            heapq.heappop(self._timer_heap)
+
+    def _second_live_deadline(self) -> Optional[int]:
+        """次早存活截止(用于 20ms 合并判断); 调用前堆顶已 prune。"""
+        if not self._timer_heap:
+            return None
+        top = heapq.heappop(self._timer_heap)
+        self._prune_timer_top()
+        second = self._timer_heap[0][0] if self._timer_heap else None
+        heapq.heappush(self._timer_heap, top)
+        return second
+
+    async def _pair_timer_loop(self) -> None:
+        """唯一的配对计时任务: 睡到最近截止时刻, 批量登记到期缺帧。"""
+        assert self._timer_event is not None
+        while True:
+            try:
+                await self._timer_loop_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # 单点任务必须有异常韧性, 一次异常不拖垮配对计时
+                self.store.add_event("pair-timer-error", f"配对计时器一轮异常(已吞没): {exc!r}")
+                await asyncio.sleep(0.05)
+
+    async def _timer_loop_once(self) -> None:
+        while True:
+            self._prune_timer_top()
+            now = perf_now()
+            anchor = self._timer_heap[0][0] if self._timer_heap else None
+            if anchor is not None and anchor <= now:
+                await self._sweep_expired(now)
+                continue
+            wake_at: Optional[int] = None
+            if anchor is not None:
+                wake_at = anchor
+                second = self._second_live_deadline()
+                if second is not None and second <= anchor + self._merge_window_ns:
+                    # 与次早截止相差 <= 合并窗口: 醒在窗口末尾, 两条截止一批登记
+                    wake_at = anchor + self._merge_window_ns
+            # 先清事件再公布睡眠锚点, 与 _register_window 的戳醒构成无丢失唤醒:
+            # 登记先 push 堆再 set 事件; 本段到 await 之间不发生让渡。
+            self._timer_event.clear()
+            self._sleep_anchor_ns = anchor
+            try:
+                if wake_at is None:
+                    await self._timer_event.wait()
+                else:
+                    self._wake_handle = self._loop.call_later(
+                        max(0.0, (wake_at - now) / 1e9), self._timer_event.set
+                    )
+                    try:
+                        await self._timer_event.wait()
+                    finally:
+                        if self._wake_handle is not None:
+                            self._wake_handle.cancel()
+                            self._wake_handle = None
+                self._timer_wakeups += 1
+            finally:
+                self._sleep_anchor_ns = None
+
+    async def _sweep_expired(self, now_ns: int) -> None:
+        """把当前已到期的存活登记收成一批, 逐对按原超时规则登记缺帧。"""
+        batch: list[PairRecord] = []
+        while self._timer_heap and self._timer_heap[0][0] <= now_ns:
+            deadline, _tie, key_str, gen = heapq.heappop(self._timer_heap)
+            rec = self.store.pairs.get(key_str)
+            if (
+                rec is None
+                or rec.timer_gen != gen
+                or rec.deadline_perf_ns is None
+                or rec.deadline_perf_ns != deadline
+            ):
+                continue  # 失效登记(已配齐/重置/驱逐), 丢弃
+            batch.append(rec)
+        if not batch:
             return
+        self._timer_batches += 1
+        self._timer_last_batch_size = len(batch)
+        if len(batch) > self._timer_max_batch_size:
+            self._timer_max_batch_size = len(batch)
+        if len(batch) > 1:
+            self._timer_merged_batches += 1
+        for idx, rec in enumerate(batch):
+            self._register_timeout(rec)
+            if (idx + 1) % _SWEEP_YIELD_EVERY == 0 and idx + 1 < len(batch):
+                # 集中登记时让出事件循环: 值班员可查状态, 两路照常转发;
+                # 让渡期间按时到达的次帧仍可配齐(该对计时状态已释放, 登记时跳过)。
+                await asyncio.sleep(0)
+
+    def _register_timeout(self, rec: PairRecord) -> None:
+        """登记一对缺帧(原看门狗规则); 每对只处理一次。"""
+        if rec.deadline_perf_ns is None:
+            return  # 已配齐/已释放, 不重复登记
+        deadline = rec.deadline_perf_ns
+        self._release_timer(rec)  # 先释放计时状态(置 None + gen+1), 保证只登记一次
+        if rec.status not in ("awaiting-follow", "awaiting-sync"):
+            return
+        lag_ns = perf_now() - deadline
+        if lag_ns > self._timer_max_lag_ns:
+            self._timer_max_lag_ns = lag_ns
+        timeout_s = rec.timeout_s
+        key_str = str(rec.key)
         if rec.sync_ingress_perf_ns is not None and rec.follow_ingress_perf_ns is None:
             rec.status = "timeout"
             rec.missing = "follow"
@@ -361,13 +562,51 @@ class TransparentClock:
             rec.missing = "unknown"
             message = f"配对超时({timeout_s:.2f}s): {key_str} 状态异常"
         self.store.stats["timeout"] += 1
+        self._timer_registered += 1
         self.store.add_event("pair-timeout", message, key=key_str, missing=rec.missing,
-                             action=self.settings.timeout_action)
+                             action=self.settings.timeout_action,
+                             register_lag_ms=round(lag_ns / 1e6, 3))
+
+    def timer_status_dict(self) -> dict[str, Any]:
+        """/api/stats 用: 实际计时任务与回调总数、唤醒次数、最长登记滞后。"""
+        tasks = 1 if (self._timer_task is not None and not self._timer_task.done()) else 0
+        callbacks = 1 if self._wake_handle is not None else 0
+        return {
+            "design": "共享扫描器: 1 个计时任务 + 至多 1 个定时回调(与待配对数无关)",
+            "timer_tasks": tasks,
+            "timer_callbacks": callbacks,
+            "timer_objects_total": tasks + callbacks,
+            "timer_objects_budget": 2,
+            "pending_windows": self._timer_live,
+            "heap_entries": len(self._timer_heap),
+            "wakeups": self._timer_wakeups,
+            "sweep_batches": self._timer_batches,
+            "merged_batches": self._timer_merged_batches,
+            "last_batch_size": self._timer_last_batch_size,
+            "max_batch_size": self._timer_max_batch_size,
+            "timeouts_registered": self._timer_registered,
+            "max_register_lag_ms": round(self._timer_max_lag_ns / 1e6, 3),
+            "merge_window_ms": round(self.settings.pair_timer_merge_ms, 3),
+        }
 
     def _handle_message(self, msg, recv_ns: int) -> None:  # msg: PtpMessage
         key = msg.key
         key_str = str(key)
         rec = self.store.get_or_create_pair(key)
+
+        # 截止判定: 窗口截止时刻由首帧入站时的配置定下; 即使缺帧还没登记
+        # (扫描器合并窗口内), 次帧也按实际入站时刻判定是否赶得上。
+        if (
+            rec.status in ("awaiting-follow", "awaiting-sync")
+            and rec.deadline_perf_ns is not None
+            and recv_ns > rec.deadline_perf_ns
+        ):
+            self._drop_late_frame(rec, msg, recv_ns, already_registered=False)
+            return
+        if rec.status == "timeout":
+            # 缺帧已登记: 同号迟到帧不复活配对(新一轮须先 reset 或换序号)
+            self._drop_late_frame(rec, msg, recv_ns, already_registered=True)
+            return
 
         if msg.message_type == MSG_SYNC:
             self.store.stats["ingress_sync"] += 1
@@ -381,8 +620,7 @@ class TransparentClock:
                 rec.order = "follow-first"
                 rec.status = "paired"
                 rec.paired_wall = wall_now()
-                if rec.watchdog_task is not None:
-                    rec.watchdog_task.cancel()
+                self._release_timer(rec)  # 配齐即释放计时状态
                 self.store.stats["paired"] += 1
                 self.store.add_event("paired", f"{key_str} 配对成功(Follow_Up 先到, 乱序)", order="follow-first",
                                      key=key_str)
@@ -400,7 +638,7 @@ class TransparentClock:
                         )
             else:
                 rec.status = "awaiting-follow"
-                self._arm_watchdog(rec)
+                self._register_window(rec, recv_ns)
                 self.store.add_event(
                     "sync-ingress", f"入站 Sync seq={msg.sequence_id} domain={msg.domain} -> 两路排队发出",
                     key=key_str,
@@ -419,8 +657,7 @@ class TransparentClock:
                 rec.order = "sync-first"
                 rec.status = "paired"
                 rec.paired_wall = wall_now()
-                if rec.watchdog_task is not None:
-                    rec.watchdog_task.cancel()
+                self._release_timer(rec)  # 配齐即释放计时状态
                 self.store.stats["paired"] += 1
                 self.store.add_event("paired", f"{key_str} 配对成功(Sync 先到)", order="sync-first", key=key_str)
                 for rt in self.paths.values():
@@ -433,12 +670,32 @@ class TransparentClock:
                     )
             else:
                 rec.status = "awaiting-sync"
-                self._arm_watchdog(rec)
+                self._register_window(rec, recv_ns)
                 self.store.add_event(
                     "follow-buffered",
                     f"入站 Follow_Up seq={msg.sequence_id}: Sync 未到, 先缓存等待(允许 Follow_Up 先到)",
                     key=key_str, correction_ns=round(msg.correction_ns, 6),
                 )
+
+    def _drop_late_frame(self, rec: PairRecord, msg, recv_ns: int, *, already_registered: bool) -> None:
+        """次帧在实际入站时刻已过截止(或缺帧已登记): 不配对、不复活, 丢弃并留痕。"""
+        self.store.stats["late_frames"] += 1
+        key_str = str(rec.key)
+        if already_registered:
+            self.store.add_event(
+                "late-frame",
+                f"{key_str} 缺帧已登记(missing={rec.missing}), 迟到的 {msg.message_type_name} "
+                f"不复活配对, 帧丢弃",
+                key=key_str, frame=msg.message_type_name, missing=rec.missing,
+            )
+        else:
+            missed_ms = round((recv_ns - (rec.deadline_perf_ns or recv_ns)) / 1e6, 3)
+            self.store.add_event(
+                "late-frame",
+                f"{key_str} 的 {msg.message_type_name} 在实际入站时刻已过配对截止 "
+                f"{missed_ms} ms(缺帧尚未登记), 判定赶不上, 帧丢弃",
+                key=key_str, frame=msg.message_type_name, missed_by_ms=missed_ms,
+            )
 
     def _enqueue(self, rt: PathRuntime, item: OutItem) -> None:
         rt.queue.put_nowait(item)

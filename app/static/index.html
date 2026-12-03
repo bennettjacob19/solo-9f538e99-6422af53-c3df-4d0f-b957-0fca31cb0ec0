@@ -321,11 +321,15 @@ async function loadStats() {
   const h = await api('GET', '/healthz');
   $('healthDot').className = 'dot ' + (h.status === 'ok' ? 'ok' : '');
   const s = h.stats;
+  const st = await api('GET', '/api/stats');
+  const t = st.pair_timer || {};
   $('statsKv').innerHTML = `
     <span class="k">入站</span><span class="mono">Sync ${s.ingress_sync} · Follow ${s.ingress_follow_up} · 解析错误 ${s.parse_errors}</span>
-    <span class="k">配对</span><span class="mono ok-text">成功 ${s.paired}</span> · <span class="mono bad-text">超时 ${s.timeout}</span>
+    <span class="k">配对</span><span class="mono ok-text">成功 ${s.paired}</span> · <span class="mono bad-text">超时 ${s.timeout}</span> · <span class="mono warn-text">迟到帧 ${s.late_frames}</span>
     <span class="k">出口</span><span class="mono">Sync ${s.egress_sync} · Follow ${s.egress_follow_up} · 错误 ${s.egress_errors}</span>
-    <span class="k">下游实收</span><span class="mono">${s.captured} 帧</span>`;
+    <span class="k">下游实收</span><span class="mono">${s.captured} 帧</span>
+    <span class="k">配对计时器</span><span class="mono ${t.timer_objects_total <= t.timer_objects_budget ? 'ok-text' : 'bad-text'}">任务+回调 ${t.timer_tasks}+${t.timer_callbacks}=${t.timer_objects_total} (预算≤${t.timer_objects_budget})</span>
+      <span class="mono">待配对 ${t.pending_windows} · 唤醒 ${t.wakeups} · 批次 ${t.sweep_batches}(合并 ${t.merged_batches}, 最近 ${t.last_batch_size} 对) · 最长登记滞后 ${t.max_register_lag_ms} ms</span>`;
 }
 
 async function refreshAll() {

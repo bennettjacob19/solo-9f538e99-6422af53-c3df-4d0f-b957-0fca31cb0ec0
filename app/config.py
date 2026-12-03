@@ -46,6 +46,7 @@ class Settings:
     captured_per_path: int
     pairs_keep: int
     paths: tuple[PathConfig, PathConfig]
+    pair_timer_merge_ms: float = 20.0  # 截止相差在此窗口内的超时合并登记(共享扫描器)
 
     @classmethod
     def load(cls) -> "Settings":
@@ -78,4 +79,5 @@ class Settings:
             captured_per_path=_env_int("CAPTURED_PER_PATH", 1000),
             pairs_keep=_env_int("PAIRS_KEEP", 2000),
             paths=(path_a, path_b),
+            pair_timer_merge_ms=_env_float("PAIR_TIMER_MERGE_MS", 20.0),
         )

@@ -259,7 +259,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.get("/api/stats", tags=["系统"])
     async def stats() -> dict[str, Any]:
-        return {"stats": engine.store.stats, "paths": [rt.status_dict() for rt in engine.paths.values()]}
+        return {
+            "stats": engine.store.stats,
+            "pair_timer": engine.timer_status_dict(),
+            "paths": [rt.status_dict() for rt in engine.paths.values()],
+        }
 
     @app.post("/api/reset", tags=["演练控制"])
     async def reset_runtime() -> dict[str, Any]:

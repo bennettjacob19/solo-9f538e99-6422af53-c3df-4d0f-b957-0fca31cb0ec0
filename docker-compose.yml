@@ -33,6 +33,7 @@ services:
       SINK_B_PORT: "3302"
       PAIR_TIMEOUT_S: "2.0"
       PAIR_TIMEOUT_ACTION: "drop"   # drop | forward-raw
+      PAIR_TIMER_MERGE_MS: "20"     # 配对计时器合并窗口: 截止相差 <=20ms 的超时合并登记
       EVENT_LOG_PATH: "/app/data/events.jsonl"
     volumes:
       - ./data:/app/data

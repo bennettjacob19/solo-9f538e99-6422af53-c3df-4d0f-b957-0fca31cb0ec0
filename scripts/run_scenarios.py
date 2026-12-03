@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""端到端场景核验: 对正在运行的 FastAPI 演练台执行四类必测场景并核对结果。
+"""端到端场景核验: 对正在运行的 FastAPI 演练台执行必测场景并核对结果。
 
 场景:
   S1 单口延迟   : A 路加 120ms 人为延迟, 核对 A/B 各自驻留与 correction 增量
@@ -7,8 +7,10 @@
   S3 暂缓一路   : hold B 路, 核对 A 照常收发、B 积压; resume 后 B 补出且驻留含暂缓时长
   S4 配对超时   : 只发 Sync / 只发 Follow_Up, 核对 timeout + missing 记录与实收
   S5 外部 UDP   : 用 scripts/ptp_drill.py 经真实 UDP 入站口再打一对(可选)
+  S6 配对计时器 : 缺帧压测(成批只发 Sync/Follow_Up)下计时任务+回调<=2、20ms 合并登记、
+                  集中到期时值班员可查状态且两路照常转发、长短期限交错、reset 后同号新窗口
 
-只用标准库; 输出人类可读表格 + JSON 报告; 任一断言失败退出码 1。
+只用标准库(+ 可选 app.ptp 构造帧); 输出人类可读表格 + JSON 报告; 任一断言失败退出码 1。
 
 用法:
   python scripts/run_scenarios.py --base-url http://127.0.0.1:8000 \
@@ -212,6 +214,7 @@ class CheckRunner:
             self.scenarios["S5_external_udp_client"] = self.s5_external_udp(udp_host, udp_port)
         else:
             print("== S5 外部 UDP 客户端: 跳过 ==")
+        self.scenarios["S6_pair_timer"] = self.s6_pair_timer(udp_host, udp_port)
 
         self.write_report()
         failed = [c for c in self.checks if not c["ok"]]
@@ -366,8 +369,156 @@ class CheckRunner:
         self.check_correction_chain("S5", seq, rec)
         return {"seq": seq, "client_returncode": proc.returncode}
 
+    # ------------------------------------------------------------ S6 pair timer
+    def storm_frames(self, mode: str, count: int, base_seq: int,
+                     udp_host: Optional[str], udp_port: int) -> str:
+        """缺帧压测: 成批只发 Sync 或只发 Follow_Up(背靠背连发)。"""
+        if udp_host:
+            cmd = [sys.executable, str(REPO_ROOT / "scripts" / "ptp_drill.py"),
+                   "--host", udp_host, "--port", str(udp_port),
+                   "--mode", mode, "--count", str(count), "--seq", str(base_seq),
+                   "--burst-gap-ms", "0"]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if proc.returncode != 0:
+                raise RuntimeError(f"ptp_drill 压测失败: {proc.stderr[-300:]}")
+            return "external-udp"
+        sys.path.insert(0, str(REPO_ROOT))
+        from app.ptp import build_follow_up, build_sync  # noqa: E402
+
+        frames = []
+        for i in range(count):
+            if mode == "sync-only":
+                frames.append(build_sync(sequence_id=base_seq + i).hex())
+            else:
+                frames.append(build_follow_up(sequence_id=base_seq + i).hex())
+        self.post("/api/drill/send-hex", {"frames_hex": frames, "gap_ms": 0})
+        return "api-send-hex"
+
+    def pair_timer_stats(self) -> dict:
+        return self.get("/api/stats")["pair_timer"]
+
+    def s6_pair_timer(self, udp_host: Optional[str], udp_port: int) -> dict:
+        print("\n== S6 配对计时器: 缺帧压测下计时对象有界、合并登记、交错期限、重置 ==")
+        via = "external-udp" if udp_host else "api-send-hex"
+
+        # ---- S6a 成批只发 Sync: 集中到期 + 计时对象 <=2 + 期间可查状态/照常转发
+        self.put("/api/config", {"pair_timeout_s": 1.5, "timeout_action": "drop"})
+        self.post("/api/reset")
+        n_sync, base_sync = 40, 6100
+        self.storm_frames("sync-only", n_sync, base_sync, udp_host, udp_port)
+        ok_pending = self.wait_until(
+            lambda: self.pair_timer_stats()["pending_windows"] >= n_sync, timeout=8)
+        t = self.pair_timer_stats()
+        self.check("S6a 压测期间等待配对的计时任务+回调合计<=2",
+                   ok_pending and t["timer_objects_total"] <= 2,
+                   f"tasks={t['timer_tasks']} callbacks={t['timer_callbacks']} pending={t['pending_windows']}")
+        self.check("S6a 40 个待配对窗口全部登记在册(共享截止堆)",
+                   ok_pending and t["pending_windows"] >= n_sync,
+                   f"pending_windows={t['pending_windows']}")
+        pairs = self.get("/api/pairs?status=awaiting-follow&limit=100")
+        self.check("S6a 集中等待期间值班员可查状态(/api/pairs)",
+                   pairs["count"] >= n_sync - 2, f"awaiting={pairs['count']}")
+        # 压测期间按时配齐的报文两路照常转发
+        ok_seq = 6199
+        self.post("/api/drill/burst", {"order": "sync-first", "sequence_id": ok_seq, "gap_ms": 10})
+        rec_ok = self.wait_pair(ok_seq, status="paired", timeout=8)
+        caps_ok = True
+        for pid in ("path-a", "path-b"):
+            try:
+                self.wait_captured_types(pid, ok_seq, ["Sync", "Follow_Up"], timeout=8)
+            except RuntimeError:
+                caps_ok = False
+        self.check("S6a 缺帧压测期间按时配齐的报文两路照常转发",
+                   rec_ok["status"] == "paired" and caps_ok)
+        # 集中到期
+        ok_all = self.wait_until(
+            lambda: self.get("/api/stats")["stats"]["timeout"] >= n_sync, timeout=12)
+        t = self.pair_timer_stats()
+        self.check("S6a 40 对集中到期全部登记缺帧(missing=follow)", ok_all,
+                   f"timeout={self.get('/api/stats')['stats']['timeout']}")
+        self.check("S6a 20ms 合并登记生效(批次/唤醒远小于对数)",
+                   1 <= t["merged_batches"] and t["sweep_batches"] <= 15 and t["wakeups"] <= 30,
+                   f"batches={t['sweep_batches']} merged={t['merged_batches']} "
+                   f"max_batch={t['max_batch_size']} wakeups={t['wakeups']}")
+        self.check("S6a 最长登记滞后有界(<=250ms)且可从 /api/stats 查看",
+                   0 < t["max_register_lag_ms"] <= 250.0,
+                   f"max_register_lag_ms={t['max_register_lag_ms']}")
+        self.check("S6a 登记后计时对象仍<=2且无遗留待配对窗口",
+                   t["timer_objects_total"] <= 2 and t["pending_windows"] == 0,
+                   f"total={t['timer_objects_total']} pending={t['pending_windows']}")
+        rec = self.wait_pair(base_sync, status="timeout", timeout=5)
+        caps = self.captured("path-a", base_sync)
+        self.check("S6a 缺帧记录 missing=follow, 两路各实收 1 帧 Sync 无 Follow",
+                   rec["missing"] == "follow" and [c["message_type"] for c in caps] == ["Sync"],
+                   f"missing={rec['missing']} A实收={[c['message_type'] for c in caps]}")
+
+        # ---- S6b 成批只发 Follow_Up: 孤儿缓存集中到期, missing=sync
+        n_follow, base_follow = 15, 6300
+        self.storm_frames("follow-only", n_follow, base_follow, udp_host, udp_port)
+        ok_all = self.wait_until(
+            lambda: self.get("/api/stats")["stats"]["timeout"] >= n_sync + n_follow, timeout=12)
+        rec = self.wait_pair(base_follow, status="timeout", timeout=5)
+        caps = self.captured("path-a", base_follow)
+        self.check("S6b 15 个只发 Follow_Up 集中到期 missing=sync 且下游零实收",
+                   ok_all and rec["missing"] == "sync" and caps == [],
+                   f"missing={rec['missing']} A实收帧数={len(caps)}")
+
+        # ---- S6c 长短期限交错: 截止按首帧入站时配置快照, 互不影响
+        self.post("/api/reset")
+        self.put("/api/config", {"pair_timeout_s": 0.5})
+        self.post("/api/drill/sync-only", {"sequence_id": 6401})
+        self.wait_pair(6401, status=None, timeout=5)  # 等首帧入站登记后再改配置
+        self.put("/api/config", {"pair_timeout_s": 2.0})
+        self.post("/api/drill/sync-only", {"sequence_id": 6402})
+        self.wait_pair(6402, status=None, timeout=5)
+        self.put("/api/config", {"pair_timeout_s": 0.5})
+        self.post("/api/drill/sync-only", {"sequence_id": 6403})
+        self.wait_pair(6403, status=None, timeout=5)
+        ok_short = self.wait_until(
+            lambda: self.pair(6401)["status"] == "timeout" and self.pair(6403)["status"] == "timeout",
+            timeout=8)
+        self.check("S6c 短超时(0.5s)窗口先到期", ok_short)
+        rec_long = self.pair(6402)
+        self.check("S6c 长超时(2.0s)窗口不被短窗口提前登记",
+                   rec_long["status"] == "awaiting-follow", f"status={rec_long['status']}")
+        self.check("S6c 截止按首帧入站时配置快照(0.5/2.0/0.5)",
+                   abs(self.pair(6401)["timeout_s"] - 0.5) < 1e-6
+                   and abs(self.pair(6402)["timeout_s"] - 2.0) < 1e-6
+                   and abs(self.pair(6403)["timeout_s"] - 0.5) < 1e-6,
+                   f"t1={self.pair(6401)['timeout_s']} t2={self.pair(6402)['timeout_s']} "
+                   f"t3={self.pair(6403)['timeout_s']}")
+        ok_long = self.wait_until(lambda: self.pair(6402)["status"] == "timeout", timeout=8)
+        self.check("S6c 长窗口按自身截止时刻到期", ok_long)
+
+        # ---- S6d 重置后同号报文按新一轮截止时刻处理
+        self.post("/api/reset")
+        self.put("/api/config", {"pair_timeout_s": 0.5})
+        self.post("/api/drill/sync-only", {"sequence_id": 6401})  # 与 S6c 同号
+        rec = self.wait_pair(6401, status=None, timeout=5)
+        self.check("S6d reset 后同号报文开新一轮窗口(awaiting-follow)",
+                   rec["status"] == "awaiting-follow", f"status={rec['status']}")
+        self.check("S6d 新窗口截止剩余时间为正(按新一轮截止时刻)",
+                   (rec.get("pair_deadline_remaining_ms") or 0) > 0,
+                   f"remaining={rec.get('pair_deadline_remaining_ms')}ms")
+        ok = self.wait_until(
+            lambda: self.pair(6401)["status"] == "timeout"
+            and self.get("/api/stats")["stats"]["timeout"] == 1, timeout=8)
+        self.check("S6d 同号报文按新一轮截止到期且只登记一次", ok)
+        t = self.pair_timer_stats()
+        self.check("S6d reset 后计时统计重新累计且对象<=2",
+                   t["timeouts_registered"] == 1 and t["timer_objects_total"] <= 2,
+                   f"registered={t['timeouts_registered']} total={t['timer_objects_total']}")
+
+        self.put("/api/config", {"pair_timeout_s": 2.0, "timeout_action": "drop"})
+        return {"via": via, "sync_storm": n_sync, "follow_storm": n_follow,
+                "pair_timer": t}
+
     def write_report(self) -> None:
         self.report_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            pair_timer = self.get("/api/stats")["pair_timer"]
+        except Exception:
+            pair_timer = None
         report = {
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "base_url": self.base_url,
@@ -376,6 +527,7 @@ class CheckRunner:
             "failed": sum(1 for c in self.checks if not c["ok"]),
             "checks": self.checks,
             "scenarios": self.scenarios,
+            "pair_timer": pair_timer,
             "residence_snapshot": self.get("/api/residence?limit=50"),
             "paths": self.get("/api/paths"),
         }

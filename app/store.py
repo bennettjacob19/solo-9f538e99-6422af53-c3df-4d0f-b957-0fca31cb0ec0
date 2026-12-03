@@ -11,7 +11,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Deque, Optional
+from typing import Any, Callable, Deque, Optional
 
 from .ptp import PairKey, PtpMessage
 
@@ -124,9 +124,16 @@ class PairRecord:
     follow_summary: Optional[dict] = None
     follow_msg: Optional[PtpMessage] = None  # 保留原始 Follow_Up 帧, 供先到缓存/超时处理
     paths: dict[str, PathPairResult] = field(default_factory=dict)
-    watchdog_task: Any = None  # asyncio.Task, 不序列化
+    # 配对计时状态(由引擎的共享扫描器管理, 不序列化):
+    # 首帧入站时按当时配置快照截止时刻 deadline = 首帧perf_ns + pair_timeout_s;
+    # 配齐/超时登记/移除时置 None 并递增 timer_gen, 使堆中残留登记失效。
+    deadline_perf_ns: Optional[int] = None
+    timer_gen: int = 0
 
     def to_dict(self) -> dict[str, Any]:
+        remaining_ms: Optional[float] = None
+        if self.deadline_perf_ns is not None:
+            remaining_ms = round((self.deadline_perf_ns - perf_now()) / 1e6, 3)
         return {
             "key": self.key.to_dict(),
             "created_wall": self.created_wall,
@@ -137,6 +144,7 @@ class PairRecord:
             "missing": self.missing,
             "paired_wall": self.paired_wall,
             "timeout_s": self.timeout_s,
+            "pair_deadline_remaining_ms": remaining_ms,
             "sync": self.sync_summary,
             "follow_up": self.follow_summary,
             "paths": [self.paths[p].to_dict() for p in sorted(self.paths)],
@@ -195,12 +203,15 @@ class Store:
         self._event_seq = 0
         self._capture_seq = {pc.path_id: 0 for pc in settings.paths}
         self.auto_seq = 0
+        # 记录被驱逐/清空时回调引擎释放配对计时状态(由 TransparentClock 注入)
+        self.on_pair_removed: Optional[Callable[[PairRecord], None]] = None
         self.stats = {
             "ingress_sync": 0,
             "ingress_follow_up": 0,
             "parse_errors": 0,
             "paired": 0,
             "timeout": 0,
+            "late_frames": 0,
             "egress_sync": 0,
             "egress_follow_up": 0,
             "egress_errors": 0,
@@ -241,8 +252,8 @@ class Store:
             if old is None:
                 break
             rec = self.pairs.pop(old, None)
-            if rec is not None and rec.watchdog_task is not None:
-                rec.watchdog_task.cancel()
+            if rec is not None and self.on_pair_removed is not None:
+                self.on_pair_removed(rec)
 
     def list_pairs(self, limit: int = 100, status: Optional[str] = None) -> list[PairRecord]:
         ids = list(self.pair_order)  # 旧 -> 新
@@ -300,9 +311,9 @@ class Store:
 
     # ---- reset ----------------------------------------------------------
     def reset(self) -> None:
-        for rec in self.pairs.values():
-            if rec.watchdog_task is not None:
-                rec.watchdog_task.cancel()
+        if self.on_pair_removed is not None:
+            for rec in self.pairs.values():
+                self.on_pair_removed(rec)
         self.pairs.clear()
         self.pair_order.clear()
         for buf in self.captured.values():

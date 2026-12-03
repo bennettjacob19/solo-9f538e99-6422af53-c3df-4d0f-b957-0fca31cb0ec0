@@ -1,5 +1,71 @@
 # 交付报告：PTPv2 双步透明时钟演练台（两路驻留时间核对）
 
+## 2026-12-03 变更：配对计时器重构（缺帧压测优化）
+
+- 结论：**已做成并实测通过**——22 个自动化测试通过（多轮）；端到端场景核验 **53/53 断言通过**；
+  缺帧压测实测 40 / 500 / 1000 对洪峰，等待配对的计时任务与定时回调合计始终 ≤2。
+
+### 1. 任务要求与兑现情况
+
+| 要求 | 兑现 |
+| --- | --- |
+| 缺帧压测（成批只发 Sync / Follow_Up）下降低配对计时开销，等待配对的计时任务和定时回调合计最多两个 | 全引擎共用 **1 个扫描器任务（`pair-timer`）+ 至多 1 个 `loop.call_later` 定时回调**，替代旧实现"每待配对记录一个 asyncio 看门狗任务"。`/api/stats` 的 `pair_timer.timer_tasks/timer_callbacks/timer_objects_total` 实时可查；压测 40/500/1000 对时实测合计 1~2，总 asyncio 任务数不随待配对数增长（test_01 断言 ≤ 基线+2） |
+| 截止时刻按首帧入站时的配置定下 | `_register_window()`：`deadline = 首帧入站 perf_ns + 当时的 pair_timeout_s`，快照存 `rec.timeout_s`；之后改配置只影响新窗口。S6c / test_02 实测 0.5s→2.0s→0.5s 交错注入，三条窗口各自按 0.5/2.0/0.5 到期 |
+| 即使缺帧还没登记，另一帧也按实际入站时刻判定是否赶得上 | `_handle_message` 入口先做截止判定：`recv_ns > rec.deadline_perf_ns` 即判"赶不上"，丢弃并记 `late-frame` 事件 + `late_frames` 计数，不配对、不复活（无论扫描器是否已登记该缺帧）。test_10 用暂停扫描器模拟登记滞后实测；test_03 实测已登记后迟到帧不复活 |
+| 截止相差 20 毫秒以内的超时可合并登记，每对按原超时规则处理一次 | 扫描器排程时若次早截止落在最早截止 +20ms 内，则醒在窗口末尾把整批一起登记；`_sweep_expired` 逐对调用 `_register_timeout`（原看门狗规则：missing 判定、drop/forward-raw、事件+JSONL），每对恰好一次（`deadline_perf_ns` 置 None + `timer_gen` 递增防重）。窗口可用 `PAIR_TIMER_MERGE_MS` 调整（默认 20） |
+| 集中登记缺帧时，值班员仍能查状态，两路能转发按时配齐的报文 | 批量登记每 64 对 `await asyncio.sleep(0)` 让出事件循环；实测 1000 对集中登记期间 `/api/stats` 响应峰值 6.0ms、均值 1.0ms（213 个登记期间样本）；S6a 实测 40 对压测窗口未到期时正常一对报文两路收齐 Sync+Follow_Up；让渡期间按时到达的次帧仍可配齐（该对计时状态已释放，登记时自动跳过） |
+| 配齐就释放计时状态 | `_release_timer()`：配齐/驱逐/重置时置空截止并递增代数，堆中残留登记由扫描器惰性清理；test_05 断言配齐后 `deadline_perf_ns is None` |
+| 重置后同号报文按新一轮的截止时刻处理 | `reset_runtime` 清空截止堆与计时统计并唤醒扫描器重新待命；S6d / test_04 实测 reset 后同序号报文开新窗口、按新截止到期且只登记一次 |
+| 从 /api/stats 查看实际计时任务与回调总数、唤醒次数和最长登记滞后 | `pair_timer` 段：`timer_tasks`、`timer_callbacks`、`timer_objects_total`、`wakeups`、`max_register_lag_ms`，另有待配对窗口数、堆长度、批次/合并批次/最大批次、累计登记数、合并窗口；仪表盘同步展示 |
+| 用 Docker Compose 启动，从 /docs 发样例报文，查缺帧和两路 UDP 实收 | 本沙箱仍无 Docker daemon（同基线限制），已用 `docker compose config` 级别校验之外的等效手段：以 Dockerfile 同一 CMD（`uvicorn app.api:app`）本地实跑，`/docs`、`/`、`/openapi.json` 均 200；经 /docs 同源 API 发 sync-only/follow-only 样例，`/api/pairs?status=timeout` 查到 `missing=follow/sync`，`/api/paths/path-a|b/captured` 查两路实收（sync-only 两路各 1 帧 Sync、孤儿 Follow 零实收） |
+| 收尾核对改动，实测长短期限交错、集中到期和重置 | 见下方"实测结果"与"改动核对" |
+
+### 2. 实现要点（改动核对）
+
+- `app/engine.py`（核心）：
+  - 删除 `_arm_watchdog`/`_pair_watchdog`（每对一个 `asyncio.Task`），新增共享计时器：
+    截止最小堆 `(deadline, tie, key, gen)` + `_pair_timer_loop` 扫描器 + `_register_window`/`_release_timer`/
+    `_sweep_expired`/`_register_timeout`/`timer_status_dict`；唤醒采用"先清事件再公布睡眠锚点、登记先 push 堆再 set 事件"的无丢失唤醒配对，且仅当新截止早于当前睡眠锚点才戳醒（压测下成批登记只戳一次）。
+  - `_handle_message` 入口新增迟到判定（过期窗口/已登记缺帧的同号帧 → `_drop_late_frame`）。
+  - 入站口与两路观测口 socket 设 `SO_RCVBUF=4MB`：500 对洪峰下观测口内核接收队列不再丢包（修前 500×2 路实收 826，修后 1000/1000）。
+  - `reset_runtime` 清堆、清零计时统计并唤醒扫描器。
+- `app/store.py`：`PairRecord.watchdog_task` → `deadline_perf_ns` + `timer_gen`；新增 `on_pair_removed` 钩子（驱逐/重置时释放计时状态）；`stats` 新增 `late_frames`；`to_dict` 新增 `pair_deadline_remaining_ms`。
+- `app/config.py`：新增 `PAIR_TIMER_MERGE_MS`（默认 20.0）。
+- `app/api.py`：`/api/stats` 增加 `pair_timer` 段。
+- `app/static/index.html`：状态区新增"配对计时器"行（任务+回调/预算、待配对、唤醒、批次、最长登记滞后）与迟到帧计数。
+- `scripts/run_scenarios.py`：新增 S6 场景（18 项断言：压测有界、合并登记、交错期限、重置），报告纳入 `pair_timer`。
+- `tests/test_pair_timer.py`：新增 6 个测试；`docker-compose.yml` 增加 `PAIR_TIMER_MERGE_MS` 环境变量。
+
+**行为变化（需知会）**：① 截止已过（含缺帧已登记）的同号迟到帧不再复活配对——旧实现会把已 timeout 的记录重新配齐，新实现按实际入站时刻判定并丢弃留痕（`late-frame` 事件、`late_frames` 计数）；新一轮须 reset 或换序号。② 重复首帧重登记窗口前先释放旧窗口（与旧"取消看门狗再重臂"语义等价）。
+
+### 3. 实测结果（本沙箱，uvicorn 本地实跑，与 Dockerfile 同 CMD）
+
+**自动化**：`python -m unittest discover -s tests` → **22/22 OK**（连跑 3 轮）；
+`python scripts/run_scenarios.py` → **53/53 断言通过**（报告 `data/verify-report.json`）。
+
+**缺帧压测（ptp_drill 外部 UDP 连发，drop 策略，超时 1.0~2.0s）**：
+
+| 规模 | 计时对象(任务+回调) | 唤醒 | 批次(合并) | 最大批次 | 最长登记滞后 | 结果 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 40 对 sync-only | 1+1=2 | 3 | 1(1) | 40 | 20.277ms | 全部 timeout/missing=follow，两路各实收 1 帧 Sync |
+| 500 对 follow-only(forward-raw) | 1 | 3 | 3(3) | 272 | 37.765ms | 500 登记 missing=sync，孤儿 Follow 1000/1000 两路实收 |
+| 1000 对 sync-only | 1 | 11 | 16(16) | 124 | 20.118ms | 登记期间 /api/stats 峰值 6.0ms、均值 1.0ms |
+
+**长短期限交错**：0.5s/2.0s/0.5s 三窗口交错登记，短窗口先集中到期、长窗口不被提前登记、最终按自身截止到期（S6c、test_02 双向实测）。
+**集中到期**：见上表；每对均按原规则处理一次（`timeout` 计数与对数精确相等）。
+**重置**：reset 后同序号报文开新窗口（`pair_deadline_remaining_ms` 为正）、按新截止到期一次、计时统计重新累计（S6d、test_04）。
+
+### 4. 待补项（本次新增）
+
+1. **容器内实跑仍待目标环境复验**：沙箱无 Docker daemon；请在交付环境 `docker compose up --build` 后用 `drill`/`test` profile 一键复跑（S6 已并入核验脚本）。
+2. **合并窗口暂只经环境变量 `PAIR_TIMER_MERGE_MS` 配置**，未开放运行时 API 调整（`pair_timeout_s` 仍可 API 动态调）。
+3. **迟到帧只留计数与事件**：`late_frames`/`late-frame` 未按配对键归档明细；如需审计谁在窗口外到达，可再加按键留档。
+4. **观测口抗洪峰依赖内核缓冲**：已设 `SO_RCVBUF=4MB`（实测 1000 帧/路不丢）；更大规模（>4k 帧瞬时）需配合 `CAPTURED_PER_PATH` 与内核 `rmem_max` 调优，或对压测限流。
+
+---
+
+## 基线交付（2026-12-02，历史存档）
+
 - 日期：2026-12-02
 - 工作目录：`/workspace`（git 分支 `main`，初始提交 `8510c33` 为空树提交，本次全部为新增文件，未改动任何既有文件）
 - 结论：**功能已做成并全部实测通过**——16 个自动化测试通过；端到端场景核验 **35/35 断言通过（连续 3 轮）**；Compose 编排通过 `docker compose config` 校验。本沙箱无 Docker daemon，容器实际启动需在目标环境执行（见第 5 节"环境限制与待补项"）。
